@@ -118,14 +118,15 @@ jobs:
         run: gh release download "$BUILD_TAG" --repo "$GITHUB_REPOSITORY" --dir dist --pattern "flint-26.3.jar*"
       - name: Verify artifact and upload versioned candidate
         env:
-          BLOOM_HOST: ${{ secrets.BLOOM_SFTP_HOST }}
-          BLOOM_PORT: ${{ vars.BLOOM_SFTP_PORT }}
-          BLOOM_USER: ${{ secrets.BLOOM_SFTP_USER }}
-          BLOOM_PASSWORD: ${{ secrets.BLOOM_SFTP_PASSWORD }}
-          BLOOM_HOST_KEY: ${{ secrets.BLOOM_SFTP_HOST_KEY }}
+          BLOOM_PANEL_URL: ${{ vars.BLOOM_PANEL_URL }}
+          BLOOM_SERVER_ID: ${{ vars.BLOOM_SERVER_ID }}
+          BLOOM_API_KEY: ${{ secrets.BLOOM_API_KEY }}
+          BLOOM_ARM_NEXT_RESTART: ${{ vars.BLOOM_ARM_NEXT_RESTART }}
+          BLOOM_EXPECTED_JAR: ${{ vars.BLOOM_EXPECTED_JAR }}
           BUILD_TAG: ${{ needs.build.outputs.tag }}
         run: |
           set -euo pipefail
           (cd dist && sha256sum --check flint-26.3.jar.sha256)
-          python -m pip install --disable-pip-version-check paramiko==3.5.1
-          python scripts/flint-stage-bloom.py
+          python -m pip install --disable-pip-version-check requests==2.32.5
+          python scripts/test-flint-stage-duckpanel.py
+          python scripts/flint-stage-duckpanel.py
