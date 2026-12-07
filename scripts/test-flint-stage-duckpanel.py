@@ -44,5 +44,28 @@ class SafetyTests(unittest.TestCase):
                     stage.main()
                 api.assert_not_called()
 
+    def test_new_candidate_uploads_directly_and_verifies(self):
+        with tempfile.TemporaryDirectory() as directory:
+            jar = Path(directory) / "test.jar"
+            jar.write_bytes(b"test jar")
+            digest = stage.hashlib.sha256(b"test jar").hexdigest()
+            with patch.object(stage, "local", str(jar)), patch.object(stage, "files", return_value={}), patch.object(stage, "signed_url", return_value="https://example.invalid/upload"), patch.object(stage.requests, "post") as post, patch.object(stage, "remote_digest", return_value=digest) as remote, patch.object(stage, "api") as api, patch.dict(os.environ, {"BLOOM_ARM_NEXT_RESTART": "false"}):
+                post.return_value.status_code = 200
+                stage.main()
+                self.assertEqual(post.call_args.kwargs["files"]["files"][0], stage.target)
+                remote.assert_called_once_with(stage.target)
+                api.assert_not_called()
+
+    def test_corrupt_new_candidate_is_not_activated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            jar = Path(directory) / "test.jar"
+            jar.write_bytes(b"test jar")
+            with patch.object(stage, "local", str(jar)), patch.object(stage, "files", return_value={}), patch.object(stage, "signed_url", return_value="https://example.invalid/upload"), patch.object(stage.requests, "post") as post, patch.object(stage, "remote_digest", return_value="wrong"), patch.object(stage, "startup") as startup, patch.dict(os.environ, {"BLOOM_ARM_NEXT_RESTART": "true"}):
+                post.return_value.status_code = 200
+                with self.assertRaisesRegex(RuntimeError, "Final remote checksum mismatch"):
+                    stage.main()
+                startup.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -7,8 +7,6 @@ import hashlib
 import os
 import re
 import sys
-import time
-import uuid
 from urllib.parse import urlparse
 
 import requests
@@ -26,7 +24,6 @@ headers = {
     "Accept": "application/vnd.pterodactyl.v1+json",
 }
 target = f"{tag}.jar"
-temporary = f"{tag}-{uuid.uuid4().hex}.part"
 local = "dist/flint-26.3.jar"
 
 def api(method, path, **kwargs):
@@ -75,16 +72,12 @@ def main():
         upload = signed_url("/files/upload")
         with open(local, "rb") as source:
             response = requests.post(upload, params={"directory": "/"},
-                                     files={"files": (temporary, source, "application/java-archive")},
+                                     files={"files": (target, source, "application/java-archive")},
                                      timeout=300, allow_redirects=False)
         if not 200 <= response.status_code < 300:
             raise RuntimeError(f"Upload: HTTP {response.status_code}")
-        if remote_digest(temporary) != expected:
-            raise RuntimeError("Uploaded candidate checksum mismatch")
-        if target in files():
-            raise RuntimeError("Candidate appeared concurrently; refusing overwrite")
-        api("PUT", "/files/rename", json={"root": "/", "files": [
-            {"from": temporary, "to": target}]})
+        # The versioned candidate is never selected for startup until verified.
+        # DuckPanel rejects the rename endpoint, so upload directly to the final name.
         if remote_digest(target) != expected:
             raise RuntimeError("Final remote checksum mismatch")
     print("Verified staged candidate:", target)
