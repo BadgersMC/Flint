@@ -1,0 +1,185 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BadgersMC <blrusso18@gmail.com>
+Date: Mon, 7 Dec 2026 14:57:05 -0500
+Subject: [PATCH] Flint authoritative crystal anchor and death protection
+ synchronization
+
+
+diff --git a/net/minecraft/server/level/ServerEntity.java b/net/minecraft/server/level/ServerEntity.java
+index b07cc6e47e5908673acaa229ddcea00060d441ce..5df5305a77f6ca24f132d6ca95d4ed286ac085a2 100644
+--- a/net/minecraft/server/level/ServerEntity.java
++++ b/net/minecraft/server/level/ServerEntity.java
+@@ -369,13 +369,28 @@ public class ServerEntity {
+ 
+     public void removePairing(final ServerPlayer player) {
+         this.entity.stopSeenByPlayer(player);
+-        player.connection.send(new ClientboundRemoveEntitiesPacket(this.entity.getId()));
++        final var packet = new ClientboundRemoveEntitiesPacket(this.entity.getId());
++        // Flint - flush the existing removal packet, never synthesize entity removal.
++        if (org.dreeam.leaf.config.modules.gameplay.CombatInteractionSync.crystalRemovalFlush
++            && this.entity instanceof net.minecraft.world.entity.boss.enderdragon.EndCrystal && this.entity.isRemoved()) {
++            player.connection.flint$sendWithImmediateFlush(packet);
++        } else {
++            player.connection.send(packet);
++        }
+     }
+ 
+     public void addPairing(final ServerPlayer player) {
+         List<Packet<? super ClientGamePacketListener>> packets = new ArrayList<>();
+         this.sendPairingData(player, packets::add);
+-        player.connection.send(new ClientboundBundlePacket(packets));
++        final var packet = new ClientboundBundlePacket(packets);
++        // Flint - flush new crystal pairing without accelerating ordinary chunk tracking.
++        if (org.dreeam.leaf.config.modules.gameplay.CombatInteractionSync.crystalSpawnFlush
++            && this.entity instanceof net.minecraft.world.entity.boss.enderdragon.EndCrystal
++            && this.entity.tickCount <= 1 && !packets.isEmpty()) {
++            player.connection.flint$sendWithImmediateFlush(packet);
++        } else {
++            player.connection.send(packet);
++        }
+         this.entity.startSeenByPlayer(player);
+     }
+ 
+diff --git a/net/minecraft/server/network/ServerGamePacketListenerImpl.java b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+index 787e7074c7ab3883264554ce4b41ae2927a987a7..ee6788611fa63feea6b067c1c0dd755a53fe7dec 100644
+--- a/net/minecraft/server/network/ServerGamePacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerGamePacketListenerImpl.java
+@@ -2099,6 +2099,8 @@ public class ServerGamePacketListenerImpl
+                     }
+                 case SWAP_ITEM_WITH_OFFHAND:
+                     if (!this.player.isSpectator()) {
++                        final boolean flintSwapSync = org.dreeam.leaf.config.modules.gameplay.CombatInteractionSync.totemSwapSync;
++                        final int flintBefore = flintSwapSync ? this.flint$deathProtectionHands() : 0;
+                         ItemStack swap = this.player.getItemInHand(InteractionHand.OFF_HAND);
+                         // CraftBukkit start - inspiration taken from DispenserRegistry (See SpigotCraft#394)
+                         org.bukkit.inventory.ItemStack mainHand = CraftItemStack.asBukkitMirror(swap);
+@@ -2106,6 +2108,10 @@ public class ServerGamePacketListenerImpl
+                         PlayerSwapHandItemsEvent swapItemsEvent = new PlayerSwapHandItemsEvent(this.getCraftPlayer(), mainHand.clone(), offHand.clone());
+                         this.cserver.getPluginManager().callEvent(swapItemsEvent);
+                         if (swapItemsEvent.isCancelled()) {
++                            if (flintSwapSync && flintBefore != 0) {
++                                this.player.containerMenu.sendAllDataToRemote();
++                                this.connection.flushChannel();
++                            }
+                             return;
+                         }
+                         if (swapItemsEvent.getOffHandItem().equals(offHand)) {
+@@ -2120,6 +2126,13 @@ public class ServerGamePacketListenerImpl
+                         }
+                         // CraftBukkit end
+                         this.player.stopUsingItem();
++                        if (flintSwapSync && (flintBefore != 0 || this.flint$deathProtectionHands() != 0)) {
++                            this.player.containerMenu.broadcastChanges();
++                            if (this.player.containerMenu != this.player.inventoryMenu) {
++                                this.player.containerSynchronizer.sendOffHandSlotChange();
++                            }
++                            this.connection.flushChannel();
++                        }
+                         if (io.papermc.paper.configuration.GlobalConfiguration.get().unsupportedSettings.updateEquipmentOnPlayerActions) this.player.detectEquipmentUpdates(); // Paper - Force update attributes.
+                     }
+ 
+@@ -2269,6 +2282,11 @@ public class ServerGamePacketListenerImpl
+                         } else if (pos.getY() < minY) {
+                             this.player.sendBuildLimitMessage(false, minY);
+                         } else {
++                            final boolean flintCrystal = org.dreeam.leaf.config.modules.gameplay.CombatInteractionSync.crystalPlacementSync && itemStack.is(Items.END_CRYSTAL);
++                            final boolean flintAnchorEnabled = org.dreeam.leaf.config.modules.gameplay.CombatInteractionSync.anchorBlockSync;
++                            final BlockState flintBefore = flintAnchorEnabled ? level.getBlockStateIfLoaded(pos) : null;
++                            final boolean flintAnchor = flintAnchorEnabled && (itemStack.is(Items.RESPAWN_ANCHOR)
++                                || (flintBefore != null && flintBefore.is(net.minecraft.world.level.block.Blocks.RESPAWN_ANCHOR)));
+                             SwingAnimation swingAnimation = itemStack.getInteractAnimation();
+                             // Paper start - Allow using signs inside spawn protection
+                             final boolean passthroughSignInteraction = (level.paperConfig().spawn.allowUsingSignsInsideSpawnProtection && level.getBlockState(pos).getBlock() instanceof net.minecraft.world.level.block.SignBlock);
+@@ -2317,6 +2335,19 @@ public class ServerGamePacketListenerImpl
+ 
+                             this.send(new ClientboundBlockUpdatePacket(level, pos));
+                             this.send(new ClientboundBlockUpdatePacket(level, pos.relative(direction)));
++                            // Flint - only acknowledge after the authoritative interaction and block corrections.
++                            if (flintCrystal || flintAnchor) {
++                                this.player.containerMenu.broadcastChanges();
++                                if (hand == InteractionHand.OFF_HAND && this.player.containerMenu != this.player.inventoryMenu) {
++                                    this.player.containerSynchronizer.sendOffHandSlotChange();
++                                }
++                                if (this.ackBlockChangesUpTo >= 0) {
++                                    this.flint$sendWithImmediateFlush(new ClientboundBlockChangedAckPacket(this.ackBlockChangesUpTo));
++                                    this.ackBlockChangesUpTo = -1;
++                                } else {
++                                    this.connection.flushChannel();
++                                }
++                            }
+                         }
+                         if (io.papermc.paper.configuration.GlobalConfiguration.get().unsupportedSettings.updateEquipmentOnPlayerActions) this.player.detectEquipmentUpdates(); // Paper - Force update attributes.
+                         // Paper - Remove unused warning
+@@ -2466,7 +2497,14 @@ public class ServerGamePacketListenerImpl
+             PlayerItemHeldEvent event = new PlayerItemHeldEvent(this.getCraftPlayer(), this.player.getInventory().getSelectedSlot(), packet.getSlot());
+             this.cserver.getPluginManager().callEvent(event);
+             if (event.isCancelled()) {
+-                this.send(new ClientboundSetHeldSlotPacket(this.player.getInventory().getSelectedSlot()));
++                final var correction = new ClientboundSetHeldSlotPacket(this.player.getInventory().getSelectedSlot());
++                if (org.dreeam.leaf.config.modules.gameplay.CombatInteractionSync.totemSwapSync
++                    && (this.player.getMainHandItem().has(DataComponents.DEATH_PROTECTION)
++                        || this.player.getInventory().getItem(packet.getSlot()).has(DataComponents.DEATH_PROTECTION))) {
++                    this.flint$sendWithImmediateFlush(correction);
++                } else {
++                    this.send(correction);
++                }
+                 this.player.resetLastActionTime();
+                 return;
+             }
+@@ -3275,6 +3313,7 @@ public class ServerGamePacketListenerImpl
+                         this.player.containerMenu.slots.size()
+                     );
+                 } else {
++                    final int flintBefore = org.dreeam.leaf.config.modules.gameplay.CombatInteractionSync.totemSwapSync ? this.flint$deathProtectionHands() : -1;
+                     boolean fullResyncNeeded = packet.stateId() != this.player.containerMenu.getStateId();
+                     this.player.containerMenu.suppressRemoteUpdates();
+                     // CraftBukkit start - Call InventoryClickEvent
+@@ -3581,13 +3620,26 @@ public class ServerGamePacketListenerImpl
+                     } else {
+                         this.player.containerMenu.broadcastChanges();
+                     }
+-                    if (packet.buttonNum() == Inventory.SLOT_OFFHAND && this.player.containerMenu != this.player.inventoryMenu) this.player.containerSynchronizer.sendOffHandSlotChange(); // Paper - update offhand data when the player is clicking in an inventory not their own as the sychronizer does not include offhand slots
++                    if (flintBefore >= 0 && flintBefore != this.flint$deathProtectionHands()) {
++                        // Flint - the menu transaction has finished and normal sync has run.
++                        if (this.player.containerMenu != this.player.inventoryMenu) {
++                            this.player.containerSynchronizer.sendOffHandSlotChange();
++                        }
++                        this.connection.flushChannel();
++                    }
++                    else if (packet.buttonNum() == Inventory.SLOT_OFFHAND && this.player.containerMenu != this.player.inventoryMenu) this.player.containerSynchronizer.sendOffHandSlotChange(); // Paper - update offhand data when the player is clicking in an inventory not their own as the sychronizer does not include offhand slots
+                     if (io.papermc.paper.configuration.GlobalConfiguration.get().unsupportedSettings.updateEquipmentOnPlayerActions) this.player.detectEquipmentUpdates(); // Paper - Force update attributes.
+                 }
+             }
+         }
+     }
+ 
++    // Flint - read authoritative hand state, never trust the packet's predicted inventory.
++    private int flint$deathProtectionHands() {
++        return (this.player.getMainHandItem().has(DataComponents.DEATH_PROTECTION) ? 1 : 0)
++            | (this.player.getOffhandItem().has(DataComponents.DEATH_PROTECTION) ? 2 : 0);
++    }
++
+     @Override
+     public void handlePlaceRecipe(final ServerboundPlaceRecipePacket packet) {
+         // Paper start - auto recipe limit
+diff --git a/net/minecraft/world/entity/LivingEntity.java b/net/minecraft/world/entity/LivingEntity.java
+index d6adac584e54d2503be91192114dc5386056f62a..35c0138ad9d682c4dd70365aad2a65b3d29dda1b 100644
+--- a/net/minecraft/world/entity/LivingEntity.java
++++ b/net/minecraft/world/entity/LivingEntity.java
+@@ -1884,6 +1884,16 @@ public abstract class LivingEntity extends Entity implements Attackable, Waypoin
+             this.setHealth(1.0F);
+             protection.applyEffects(protectionItem, this);
+             this.level().broadcastEntityEvent(this, EntityEvent.PROTECTED_FROM_DEATH);
++            // Flint - death protection has succeeded through the normal event and consumption path.
++            if (this instanceof ServerPlayer flintPlayer) {
++                final boolean syncInventory = protectionItem != null && org.dreeam.leaf.config.modules.gameplay.CombatInteractionSync.totemInventorySync;
++                if (syncInventory) {
++                    flintPlayer.containerMenu.sendAllDataToRemote();
++                }
++                if (syncInventory || org.dreeam.leaf.config.modules.gameplay.CombatInteractionSync.totemPopFlush) {
++                    flintPlayer.connection.connection.flushChannel();
++                }
++            }
+         }
+ 
+         return protection != null;
