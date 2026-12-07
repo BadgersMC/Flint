@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BadgersMC <41898282+github-actions[bot]@users.noreply.github.com>
+Date: Mon, 7 Dec 2026 13:36:11 -0500
+Subject: [PATCH] Flint configurable melee knockback responsiveness
+
+
+diff --git a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+index ff43206..c65dbc5 100644
+--- a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+@@ -357,6 +357,14 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+     }
+ 
+     public void send(final Packet<?> packet, final @Nullable ChannelFutureListener listener) {
++        this.send(packet, listener, false);
++    }
++
++    public void flint$sendWithImmediateFlush(final Packet<?> packet) {
++        this.send(packet, null, true);
++    }
++
++    private void send(final Packet<?> packet, final @Nullable ChannelFutureListener listener, final boolean forceFlush) {
+         // CraftBukkit start
+         if (packet == null) {
+             return;
+@@ -379,7 +387,7 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+             this.close();
+         }
+ 
+-        boolean flush = !this.suspendFlushingOnServerThread || !this.server.isSameThread();
++        boolean flush = forceFlush || !this.suspendFlushingOnServerThread || !this.server.isSameThread();
+ 
+         try {
+             this.connection.send(packet, listener, flush);
+diff --git a/net/minecraft/world/entity/player/Player.java b/net/minecraft/world/entity/player/Player.java
+index dff11d9..5a15cf9 100644
+--- a/net/minecraft/world/entity/player/Player.java
++++ b/net/minecraft/world/entity/player/Player.java
+@@ -1401,28 +1401,78 @@ public abstract class Player extends Avatar implements ContainerUser {
+ 
+         if (entity instanceof ServerPlayer serverPlayer && entity.syncVelocity) {
+             // CraftBukkit start - Add Velocity Event
+-            boolean cancelled = false;
+-            org.bukkit.entity.Player player = (org.bukkit.entity.Player) entity.getBukkitEntity();
+-            org.bukkit.util.Vector velocity = org.bukkit.craftbukkit.util.CraftVector.toBukkit(oldMovement);
++            final var plugins = this.level().getCraftServer().getPluginManager();
++            final boolean meleePvp = this instanceof ServerPlayer && damageSource.getDirectEntity() == this;
++            final boolean flush = meleePvp && org.dreeam.leaf.config.modules.gameplay.MeleeKnockback.immediateFlush;
++            final boolean deduplicate = meleePvp && org.dreeam.leaf.config.modules.gameplay.MeleeKnockback.preventDuplicateVelocity;
++            final boolean synchronize = meleePvp && org.dreeam.leaf.config.modules.gameplay.MeleeKnockback.synchronize
++                && !plugins.isPluginEnabled("KnockbackSync");
++
++            final Vec3 currentVelocity = serverPlayer.getDeltaMovement();
++            final Vec3 adjustedVelocity = synchronize ? flint$synchronizeKnockback(serverPlayer, oldMovement, currentVelocity) : currentVelocity;
++            final boolean adjusted = adjustedVelocity != currentVelocity;
++            if (adjusted) {
++                serverPlayer.setDeltaMovement(adjustedVelocity);
++            }
+ 
+-            org.bukkit.event.player.PlayerVelocityEvent event = new org.bukkit.event.player.PlayerVelocityEvent(player, velocity.clone());
+-            this.level().getCraftServer().getPluginManager().callEvent(event);
++            final org.bukkit.entity.Player player = serverPlayer.getBukkitEntity();
++            final org.bukkit.util.Vector velocity = org.bukkit.craftbukkit.util.CraftVector.toBukkit(adjusted ? adjustedVelocity : oldMovement);
++            final org.bukkit.event.player.PlayerVelocityEvent event = new org.bukkit.event.player.PlayerVelocityEvent(player, velocity.clone());
++            plugins.callEvent(event);
+ 
+-            if (event.isCancelled()) {
+-                cancelled = true;
+-            } else if (!velocity.equals(event.getVelocity())) {
+-                player.setVelocity(event.getVelocity());
++            if (!event.isCancelled()) {
++                if (!velocity.equals(event.getVelocity())) {
++                    player.setVelocity(event.getVelocity());
++                }
++                final ClientboundSetEntityMotionPacket packet = new ClientboundSetEntityMotionPacket(entity);
++                if (flush) {
++                    serverPlayer.connection.flint$sendWithImmediateFlush(packet);
++                } else {
++                    serverPlayer.connection.send(packet);
++                }
+             }
+ 
+-            if (!cancelled) {
+-            serverPlayer.connection.send(new ClientboundSetEntityMotionPacket(entity));
+-            entity.syncVelocity = false;
+-            entity.setDeltaMovement(oldMovement);
++            // Accepted updates already consume syncVelocity in Paper. Also consume cancelled
++            // direct melee updates when opted in, or when our prediction changed the velocity.
++            // This prevents the tracker from re-emitting the same cancelled knockback.
++            if (!event.isCancelled() || deduplicate || adjusted) {
++                entity.syncVelocity = false;
++                entity.setDeltaMovement(oldMovement);
+             }
+             // CraftBukkit end
+         }
+     }
+ 
++    // Flint - optional, bounded latency compensation for direct melee PvP only.
++    private static Vec3 flint$synchronizeKnockback(final ServerPlayer victim, final Vec3 beforeHit, final Vec3 velocity) {
++        final int latency = victim.connection.latency();
++        if (latency < org.dreeam.leaf.util.KnockbackPrediction.MIN_LATENCY_MILLIS || velocity.equals(beforeHit)
++            || victim.onGround() || victim.isFallFlying() || victim.getAbilities().flying || victim.isPassenger()
++            || victim.isNoGravity() || victim.isInWater() || victim.isInLava() || victim.onClimbable()
++            || victim.hasEffect(MobEffects.SLOW_FALLING) || victim.hasEffect(MobEffects.LEVITATION)
++            || victim.getBlockStateOn().is(net.minecraft.world.level.block.Blocks.SCAFFOLDING)
++            || victim.level().getBlockState(victim.blockPosition()).is(net.minecraft.world.level.block.Blocks.COBWEB)) {
++            return velocity;
++        }
++
++        final double resistance = victim.getAttributeValue(Attributes.KNOCKBACK_RESISTANCE);
++        final double groundedLift = Math.min(0.4, 0.4 * (1.0 - resistance));
++        if (!Double.isFinite(groundedLift) || groundedLift <= 0.0 || groundedLift <= velocity.y) {
++            return velocity;
++        }
++
++        final AABB box = victim.getBoundingBox();
++        final double probeDepth = org.dreeam.leaf.util.KnockbackPrediction.MAX_GROUND_DISTANCE + 1.0E-6;
++        final double groundDistance = -net.minecraft.world.phys.shapes.Shapes.collide(Direction.Axis.Y, box,
++            victim.level().getBlockCollisions(victim, box.expandTowards(0, -probeDepth, 0)), -probeDepth);
++        if (!org.dreeam.leaf.util.KnockbackPrediction.predictsLanding(beforeHit.y, groundDistance,
++            victim.getGravity(), latency, victim.level().tickRateManager().tickrate())) {
++            return velocity;
++        }
++
++        return new Vec3(velocity.x, groundedLift, velocity.z);
++    }
++
+     @Override
+     public float getVoicePitch() {
+         return 1.0F;
