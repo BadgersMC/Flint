@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BadgersMC <blrusso18@gmail.com>
+Date: Mon, 7 Dec 2026 12:00:00 -0500
+Subject: [PATCH] Configurable per-tick player movement tracking
+
+
+diff --git a/net/minecraft/server/level/ServerEntity.java b/net/minecraft/server/level/ServerEntity.java
+--- a/net/minecraft/server/level/ServerEntity.java
++++ b/net/minecraft/server/level/ServerEntity.java
+@@ -160,4 +160,6 @@ public class ServerEntity {
+-        if (this.forceStateResync || this.entity.needsSync || this.updateInterval.test(this.tickCount) || this.entity.getEntityData().isDirty()) { // Paper - fix desync when a player is added to the tracker
++        if (this.forceStateResync || this.entity.needsSync || this.updateInterval.test(this.tickCount)
++            || (this.entity instanceof ServerPlayer && org.dreeam.leaf.config.modules.opt.PlayerMovementPacketInterval.ticks == 1)
++            || this.entity.getEntityData().isDirty()) { // Flint - per-tick player movement tracking
+             byte yRotn = Mth.packDegrees(this.entity.getYRot());
+             byte xRotn = Mth.packDegrees(this.entity.getXRot());
+             boolean shouldSendRotation = Math.abs(yRotn - this.lastSentYRot) >= 1 || Math.abs(xRotn - this.lastSentXRot) >= 1; // Leaf - Multithreaded tracker - diff on change
+@@ -530,4 +532,6 @@ public class ServerEntity {
+-        if (force || this.entity.needsSync || this.updateInterval.test(this.tickCount) || this.entity.getEntityData().isDirty()) { // Paper - fix desync when a player is added to the tracker
++        if (force || this.entity.needsSync || this.updateInterval.test(this.tickCount)
++            || (this.entity instanceof ServerPlayer && org.dreeam.leaf.config.modules.opt.PlayerMovementPacketInterval.ticks == 1)
++            || this.entity.getEntityData().isDirty()) { // Flint - per-tick player movement tracking
+             byte yRotn = Mth.packDegrees(this.entity.getYRot());
+             byte xRotn = Mth.packDegrees(this.entity.getXRot());
+             boolean shouldSendRotation = Math.abs(yRotn - this.lastSentYRot) >= 1 || Math.abs(xRotn - this.lastSentXRot) >= 1;

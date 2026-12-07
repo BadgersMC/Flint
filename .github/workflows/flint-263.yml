@@ -1,0 +1,131 @@
+name: Flint 26.3 - sync and build
+on:
+  push:
+    branches: [ver/26.3]
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flint-26.3-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'BadgersMC/Flint' && github.ref == 'refs/heads/ver/26.3'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    outputs:
+      published: ${{ steps.publish.outputs.published }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Merge Leaf 26.3 upstream
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git fetch --no-tags https://github.com/Winds-Studio/Leaf.git refs/heads/ver/26.3
+          upstream=$(git rev-parse FETCH_HEAD)
+          git merge --no-edit "$upstream"
+          source=$(git rev-parse HEAD)
+          tag="flint-26.3-$source"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "source=$source" >> "$GITHUB_OUTPUT"
+          echo "upstream=$upstream" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-java@v4
+        if: steps.plan.outputs.build == 'true'
+        with:
+          distribution: zulu
+          java-version: '25'
+          cache: gradle
+      - name: Apply patches and compile
+        if: steps.plan.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew applyAllPatches --stacktrace --no-daemon
+          ./gradlew createLeafclipJar --stacktrace --no-daemon
+      - name: Prepare verified artifact
+        if: steps.plan.outputs.build == 'true'
+        env:
+          SOURCE: ${{ steps.plan.outputs.source }}
+          UPSTREAM: ${{ steps.plan.outputs.upstream }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          jars=(leaf-server/build/libs/leaf-leafclip-26.3*.jar)
+          test "${#jars[@]}" -eq 1
+          mkdir -p dist
+          cp "${jars[0]}" dist/flint-26.3.jar
+          jar tf dist/flint-26.3.jar >/dev/null
+          (cd dist && sha256sum flint-26.3.jar > flint-26.3.jar.sha256)
+          printf 'source=%s\nupstream=%s\n' "$SOURCE" "$UPSTREAM" > dist/build-info.txt
+      - uses: actions/upload-artifact@v4
+        if: steps.plan.outputs.build == 'true'
+        with:
+          name: flint-26.3
+          path: dist/
+          if-no-files-found: error
+      - name: Advance source branch and publish release
+        id: publish
+        if: steps.plan.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          SOURCE: ${{ steps.plan.outputs.source }}
+          UPSTREAM: ${{ steps.plan.outputs.upstream }}
+        run: |
+          set -euo pipefail
+          gh auth setup-git
+          git push origin HEAD:refs/heads/ver/26.3
+          gh release create "$TAG" --target "$SOURCE" --prerelease \
+            --title "Flint 26.3 - ${UPSTREAM:0:8}" \
+            --notes "Leaf upstream: $UPSTREAM. Flint source: $SOURCE. Compile and archive checks passed; runtime validation is separate." \
+            dist/flint-26.3.jar dist/flint-26.3.jar.sha256 dist/build-info.txt
+          echo "published=true" >> "$GITHUB_OUTPUT"
+
+  stage-bloom:
+    needs: build
+    if: needs.build.result == 'success' && needs.build.outputs.tag != '' && vars.BLOOM_STAGE_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: bloom-staging
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download exact published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_TAG: ${{ needs.build.outputs.tag }}
+        run: gh release download "$BUILD_TAG" --repo "$GITHUB_REPOSITORY" --dir dist --pattern "flint-26.3.jar*"
+      - name: Verify artifact and upload versioned candidate
+        env:
+          BLOOM_HOST: ${{ secrets.BLOOM_SFTP_HOST }}
+          BLOOM_PORT: ${{ vars.BLOOM_SFTP_PORT }}
+          BLOOM_USER: ${{ secrets.BLOOM_SFTP_USER }}
+          BLOOM_PASSWORD: ${{ secrets.BLOOM_SFTP_PASSWORD }}
+          BLOOM_HOST_KEY: ${{ secrets.BLOOM_SFTP_HOST_KEY }}
+          BUILD_TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum --check flint-26.3.jar.sha256)
+          python -m pip install --disable-pip-version-check paramiko==3.5.1
+          python scripts/flint-stage-bloom.py
