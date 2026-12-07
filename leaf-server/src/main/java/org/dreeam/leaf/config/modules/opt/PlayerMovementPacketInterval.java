@@ -6,7 +6,6 @@ import org.dreeam.leaf.config.ConfigModule;
 public final class PlayerMovementPacketInterval extends ConfigModule {
     public static volatile int ticks = 2;
 
-    @Override
     public String basePath() {
         return ConfigCategory.PERF.basePath();
     }
